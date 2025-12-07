@@ -1,0 +1,104 @@
+http:
+  middlewares:
+    # Security headers middleware
+    securityHeaders:
+      headers:
+        # HSTS with preload
+        stsSeconds: 63072000
+        stsIncludeSubdomains: true
+        stsPreload: true
+        # Prevent clickjacking
+        customFrameOptionsValue: "SAMEORIGIN"
+        # XSS Protection
+        customResponseHeaders:
+          X-Content-Type-Options: "nosniff"
+          X-XSS-Protection: "1; mode=block"
+          X-Frame-Options: "SAMEORIGIN"
+          Referrer-Policy: "strict-origin-when-cross-origin"
+          Permissions-Policy: "geolocation=(self), microphone=(), camera=()"
+          # Content Security Policy (adjust as needed for your apps)
+          Content-Security-Policy: "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline';"
+        # Force HTTPS
+        forceSTSHeader: true
+        # Remove Server header
+        browserXssFilter: true
+        contentTypeNosniff: true
+    
+    # Rate limiting middleware
+    rateLimit:
+      rateLimit:
+        average: 100
+        burst: 50
+        period: 1s
+    
+    # Strict rate limit for sensitive endpoints
+    strictRateLimit:
+      rateLimit:
+        average: 10
+        burst: 5
+        period: 1s
+    
+    # IP whitelist for admin/sensitive routes
+    # Configure IPs in .env file
+    adminWhitelist:
+      ipWhiteList:
+        sourceRange:
+          - "127.0.0.1/32"
+          - "10.0.0.0/8"
+          - "172.16.0.0/12"
+          - "192.168.0.0/16"
+    
+    # Basic auth for dashboard
+    # Configure credentials in .env file
+    dashboardAuth:
+      basicAuth:
+        users:
+          - "admin:$apr1$H6uskkkW$IgXLP6ewTrSuBkTrqE8wj/"
+    
+    # Compress responses
+    compression:
+      compress: {}
+
+  # Secure dashboard router
+  routers:
+    dashboard:
+      rule: "Host(`traefik.yourdomain.com`)"
+      service: api@internal
+      entryPoints:
+        - websecure
+      middlewares:
+        - dashboardAuth
+        - adminWhitelist
+        - securityHeaders
+        - strictRateLimit
+      tls:
+        certResolver: myresolver
+
+# Modern TLS options
+tls:
+  options:
+    modern:
+      minVersion: VersionTLS13
+      cipherSuites:
+        - TLS_AES_128_GCM_SHA256
+        - TLS_AES_256_GCM_SHA384
+        - TLS_CHACHA20_POLY1305_SHA256
+      curvePreferences:
+        - CurveP521
+        - CurveP384
+      sniStrict: true
+    
+    # Intermediate compatibility (if you need older client support)
+    intermediate:
+      minVersion: VersionTLS12
+      cipherSuites:
+        - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        - TLS_AES_128_GCM_SHA256
+        - TLS_AES_256_GCM_SHA384
+        - TLS_CHACHA20_POLY1305_SHA256
+      curvePreferences:
+        - CurveP521
+        - CurveP384
+      sniStrict: true

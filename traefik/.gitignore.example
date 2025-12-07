@@ -1,0 +1,33 @@
+# Environment variables (contains secrets)
+.env
+.env.*
+!.env.example
+
+# ACME certificates (contains private keys)
+acme/
+*.json
+
+# Logs (may contain sensitive information)
+logs/
+*.log
+
+# Backup files
+*.bak
+*.backup
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+.directory
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary files
+tmp/
+temp/

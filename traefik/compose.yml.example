@@ -1,0 +1,59 @@
+services:
+  traefik:
+    image: traefik:latest
+    container_name: traefik
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - web
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"  # HTTP/3
+      # Dashboard port - only expose if you need external access
+      # Otherwise access via Docker network or remove this
+      - "127.0.0.1:8080:8080"
+    environment:
+      - LE_EMAIL=${LE_EMAIL}
+      - TZ=Europe/London  # Set your timezone
+    volumes:
+      # Docker socket (read-only for security)
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Static configuration
+      - ./traefik.yml:/etc/traefik/traefik.yml:ro
+      # Dynamic configuration
+      - ./config:/etc/traefik/config:ro
+      # ACME certificates
+      - ./acme:/acme
+      # Logs
+      - ./logs:/var/log/traefik
+    labels:
+      # Enable Traefik for this container
+      - "traefik.enable=true"
+      
+      # Dashboard
+      - "traefik.http.routers.dashboard.rule=Host(`${TRAEFIK_DOMAIN}`)"
+      - "traefik.http.routers.dashboard.entrypoints=websecure"
+      - "traefik.http.routers.dashboard.service=api@internal"
+      - "traefik.http.routers.dashboard.tls.certresolver=myresolver"
+      
+      # Middlewares
+      - "traefik.http.routers.dashboard.middlewares=dashboard-auth,dashboard-whitelist,securityHeaders@file,strictRateLimit@file"
+      
+      # Basic Auth
+      - "traefik.http.middlewares.dashboard-auth.basicauth.users=${TRAEFIK_BASIC_AUTH}"
+      
+      # IP Whitelist
+      - "traefik.http.middlewares.dashboard-whitelist.ipwhitelist.sourcerange=${TRAEFIK_WHITELIST_IPS}"
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+networks:
+  web:
+    name: ${TRAEFIK_NETWORK}
+    external: false
