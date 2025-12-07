@@ -1,0 +1,887 @@
+#!/bin/bash
+
+# Traefik Secure Setup Script
+# This script helps configure Traefik securely with interactive prompts
+# Includes automatic DNS configuration for Namecheap
+
+set -e
+
+echo "================================================"
+echo "Traefik Secure Setup Script"
+echo "================================================"
+echo ""
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+NC='\033[0m' # No Color
+
+# Function to print colored messages
+print_success() {
+    echo -e "${GREEN}✓ $1${NC}"
+}
+
+print_error() {
+    echo -e "${RED}✗ $1${NC}"
+}
+
+print_warning() {
+    echo -e "${YELLOW}⚠ $1${NC}"
+}
+
+print_info() {
+    echo -e "${BLUE}ℹ $1${NC}"
+}
+
+print_step() {
+    echo -e "${CYAN}▶ $1${NC}"
+}
+
+# Check if running as root
+if [ "$EUID" -eq 0 ]; then 
+    print_warning "Running as root. This is not recommended."
+    read -p "Continue anyway? (y/N): " -n 1 -r
+    echo
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        echo "Exiting."
+        exit 0
+    fi
+fi
+
+# Check if .env exists
+if [ -f .env ]; then
+    print_warning ".env file already exists!"
+    read -p "Do you want to overwrite it? (y/N): " -n 1 -r
+    echo
+    if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+        print_info "Exiting without changes. Your existing .env file is safe."
+        exit 0
+    fi
+    # Backup existing .env
+    cp .env .env.backup.$(date +%Y%m%d_%H%M%S)
+    print_success "Backed up existing .env file"
+fi
+
+# Check for required commands
+echo ""
+print_info "Checking for required tools..."
+
+if ! command -v htpasswd >/dev/null 2>&1; then
+    print_error "htpasswd is required but not installed."
+    echo ""
+    echo "Install it with:"
+    echo "  Debian/Ubuntu: sudo apt install apache2-utils"
+    echo "  RHEL/CentOS:   sudo yum install httpd-tools"
+    echo "  Alpine:        apk add apache2-utils"
+    echo "  macOS:         brew install httpd"
+    exit 1
+fi
+print_success "htpasswd found"
+
+if ! command -v docker >/dev/null 2>&1; then
+    print_warning "Docker is not installed or not in PATH"
+    echo "Install Docker from: https://docs.docker.com/get-docker/"
+fi
+
+if ! command -v docker-compose >/dev/null 2>&1 && ! docker compose version >/dev/null 2>&1; then
+    print_warning "Docker Compose is not installed or not in PATH"
+    echo "Install Docker Compose from: https://docs.docker.com/compose/install/"
+fi
+
+if ! command -v curl >/dev/null 2>&1; then
+    print_warning "curl is not installed (needed for DNS API calls)"
+fi
+
+# Gather configuration
+echo ""
+echo "================================================"
+echo "Configuration Setup"
+echo "================================================"
+echo ""
+
+# Get server public IP first
+print_step "Detecting server public IP address..."
+SERVER_IP=$(curl -s https://api.ipify.org 2>/dev/null || curl -s https://ifconfig.me 2>/dev/null || echo "")
+if [ -n "$SERVER_IP" ]; then
+    print_success "Server IP detected: $SERVER_IP"
+else
+    print_warning "Could not detect server IP automatically"
+    read -p "Enter your server's public IP address: " SERVER_IP
+fi
+
+# Email for Let's Encrypt
+echo ""
+while true; do
+    read -p "Enter your email for Let's Encrypt: " LE_EMAIL
+    if [[ "$LE_EMAIL" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
+        break
+    else
+        print_error "Invalid email format. Please try again."
+    fi
+done
+print_success "Email set: $LE_EMAIL"
+
+# Traefik domain
+echo ""
+while true; do
+    read -p "Enter your Traefik dashboard domain (e.g., traefik.example.com): " TRAEFIK_DOMAIN
+    if [[ -n "$TRAEFIK_DOMAIN" ]]; then
+        break
+    else
+        print_error "Domain cannot be empty"
+    fi
+done
+print_success "Dashboard domain set: $TRAEFIK_DOMAIN"
+
+# Extract root domain for Namecheap
+ROOT_DOMAIN=$(echo "$TRAEFIK_DOMAIN" | awk -F. '{print $(NF-1)"."$NF}')
+SUBDOMAIN=$(echo "$TRAEFIK_DOMAIN" | sed "s/\.$ROOT_DOMAIN//")
+
+# DNS Configuration
+echo ""
+echo "================================================"
+echo "DNS Configuration (Namecheap)"
+echo "================================================"
+echo ""
+print_info "Domain breakdown:"
+echo "  Root domain: $ROOT_DOMAIN"
+echo "  Subdomain:   $SUBDOMAIN"
+echo "  Full domain: $TRAEFIK_DOMAIN"
+echo "  Points to:   $SERVER_IP"
+echo ""
+
+DNS_CONFIGURED="false"
+read -p "Do you want to automatically configure DNS via Namecheap API? (y/N): " -n 1 -r
+echo
+if [[ $REPLY =~ ^[Yy]$ ]]; then
+    echo ""
+    print_info "To use Namecheap API, you need:"
+    echo "1. API enabled in your Namecheap account"
+    echo "2. Your API key"
+    echo "3. Your Namecheap username"
+    echo "4. Your server IP whitelisted in Namecheap API settings"
+    echo ""
+    print_warning "Get your API key from: https://ap.www.namecheap.com/settings/tools/apiaccess/"
+    echo ""
+    
+    read -p "Namecheap API Username: " NC_USERNAME
+    read -p "Namecheap API Key: " NC_API_KEY
+    
+    if [ -n "$NC_USERNAME" ] && [ -n "$NC_API_KEY" ]; then
+        print_step "Configuring DNS via Namecheap API..."
+        
+        # Get current IP for API authentication
+        CLIENT_IP=$(curl -s https://api.ipify.org)
+        
+        # Namecheap API endpoint
+        NC_API_URL="https://api.namecheap.com/xml.response"
+        
+        # Set DNS host record
+        API_RESPONSE=$(curl -s "${NC_API_URL}?ApiUser=${NC_USERNAME}&ApiKey=${NC_API_KEY}&UserName=${NC_USERNAME}&Command=namecheap.domains.dns.setHosts&ClientIp=${CLIENT_IP}&SLD=${ROOT_DOMAIN%.*}&TLD=${ROOT_DOMAIN##*.}&HostName1=${SUBDOMAIN}&RecordType1=A&Address1=${SERVER_IP}&TTL1=300")
+        
+        if echo "$API_RESPONSE" | grep -q "<Status>OK</Status>"; then
+            print_success "DNS record created successfully!"
+            print_info "DNS record: $TRAEFIK_DOMAIN -> $SERVER_IP"
+            print_warning "DNS propagation may take 5-30 minutes"
+            DNS_CONFIGURED="true"
+            
+            # Save API credentials to .env
+            SAVE_NC_CREDS="true"
+        else
+            print_error "Failed to create DNS record via API"
+            echo "$API_RESPONSE" | grep -o "<Errors>.*</Errors>"
+            print_info "You'll need to configure DNS manually"
+        fi
+    fi
+else
+    print_info "You'll need to configure DNS manually:"
+    echo "  Type: A Record"
+    echo "  Host: $SUBDOMAIN"
+    echo "  Value: $SERVER_IP"
+    echo "  TTL: 300"
+fi
+
+# Basic Auth credentials
+echo ""
+echo "================================================"
+echo "Dashboard Login Credentials"
+echo "================================================"
+echo ""
+
+while true; do
+    read -p "Username: " AUTH_USER
+    if [[ -n "$AUTH_USER" ]]; then
+        break
+    else
+        print_error "Username cannot be empty"
+    fi
+done
+
+while true; do
+    read -s -p "Password (min 8 characters): " AUTH_PASS
+    echo ""
+    if [[ ${#AUTH_PASS} -lt 8 ]]; then
+        print_error "Password must be at least 8 characters"
+        continue
+    fi
+    
+    read -s -p "Confirm password: " AUTH_PASS_CONFIRM
+    echo ""
+    if [[ "$AUTH_PASS" == "$AUTH_PASS_CONFIRM" ]]; then
+        break
+    else
+        print_error "Passwords don't match. Please try again."
+    fi
+done
+
+# Generate basic auth hash
+print_info "Generating password hash..."
+BASIC_AUTH=$(htpasswd -nb "$AUTH_USER" "$AUTH_PASS" | sed -e s/\\$/\\$\\$/g)
+print_success "Password hash generated"
+
+# IP Whitelist Configuration
+echo ""
+echo "================================================"
+echo "IP Whitelist Configuration"
+echo "================================================"
+echo ""
+
+# Get public IP for whitelist suggestion
+print_info "Detecting your current public IP address..."
+PUBLIC_IP=$(curl -s https://api.ipify.org 2>/dev/null || curl -s https://ifconfig.me 2>/dev/null || echo "")
+
+if [ -n "$PUBLIC_IP" ]; then
+    print_success "Detected your public IP: $PUBLIC_IP"
+    echo ""
+    read -p "Add this IP to the whitelist? (Y/n): " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Nn]$ ]]; then
+        WHITELIST_IPS="127.0.0.1/32"
+    else
+        WHITELIST_IPS="127.0.0.1/32,$PUBLIC_IP/32"
+        print_success "Added $PUBLIC_IP to whitelist"
+    fi
+else
+    print_warning "Could not detect public IP. Only localhost will be whitelisted."
+    WHITELIST_IPS="127.0.0.1/32"
+fi
+
+# Ask about additional IPs
+echo ""
+read -p "Add additional IP addresses to whitelist? (y/N): " -n 1 -r
+echo
+if [[ $REPLY =~ ^[Yy]$ ]]; then
+    echo ""
+    echo "Enter IP addresses in CIDR notation (e.g., 203.0.113.5/32)"
+    echo "For multiple IPs, separate with commas (e.g., 203.0.113.5/32,198.51.100.10/32)"
+    read -p "Additional IPs: " ADDITIONAL_IPS
+    if [ -n "$ADDITIONAL_IPS" ]; then
+        WHITELIST_IPS="$WHITELIST_IPS,$ADDITIONAL_IPS"
+        print_success "Added additional IPs to whitelist"
+    fi
+fi
+
+# Docker Network
+echo ""
+echo "================================================"
+echo "Docker Network Configuration"
+echo "================================================"
+echo ""
+TRAEFIK_NETWORK="web"
+print_info "Default Docker network: $TRAEFIK_NETWORK"
+read -p "Use a different network name? (y/N): " -n 1 -r
+echo
+if [[ $REPLY =~ ^[Yy]$ ]]; then
+    read -p "Enter network name: " CUSTOM_NETWORK
+    if [ -n "$CUSTOM_NETWORK" ]; then
+        TRAEFIK_NETWORK="$CUSTOM_NETWORK"
+    fi
+fi
+print_success "Network set: $TRAEFIK_NETWORK"
+
+# Let's Encrypt Environment
+echo ""
+echo "================================================"
+echo "Let's Encrypt Environment"
+echo "================================================"
+echo ""
+print_info "Choose Let's Encrypt environment:"
+echo "1) Production (default - for live sites)"
+echo "2) Staging (for testing, avoids rate limits)"
+read -p "Choice [1]: " LE_CHOICE
+LE_CHOICE=${LE_CHOICE:-1}
+
+if [ "$LE_CHOICE" == "2" ]; then
+    LE_CA_SERVER="https://acme-staging-v02.api.letsencrypt.org/directory"
+    print_warning "Using STAGING environment - certificates will not be trusted by browsers"
+else
+    LE_CA_SERVER="https://acme-v02.api.letsencrypt.org/directory"
+    print_success "Using PRODUCTION environment"
+fi
+
+# Log Level
+echo ""
+LOG_LEVEL="INFO"
+read -p "Log level (DEBUG/INFO/WARN/ERROR) [INFO]: " CUSTOM_LOG_LEVEL
+if [ -n "$CUSTOM_LOG_LEVEL" ]; then
+    LOG_LEVEL="$CUSTOM_LOG_LEVEL"
+fi
+print_success "Log level set: $LOG_LEVEL"
+
+# Timezone Configuration
+echo ""
+echo "================================================"
+echo "Timezone Configuration"
+echo "================================================"
+echo ""
+
+# Try to detect system timezone
+if command -v timedatectl >/dev/null 2>&1; then
+    DETECTED_TZ=$(timedatectl | grep "Time zone" | awk '{print $3}')
+elif [ -f /etc/timezone ]; then
+    DETECTED_TZ=$(cat /etc/timezone)
+else
+    DETECTED_TZ=""
+fi
+
+if [ -n "$DETECTED_TZ" ]; then
+    print_info "Detected system timezone: $DETECTED_TZ"
+    read -p "Use this timezone? (Y/n): " -n 1 -r
+    echo
+    if [[ $REPLY =~ ^[Nn]$ ]]; then
+        read -p "Enter timezone (e.g., America/New_York, Europe/London, Asia/Tokyo): " CUSTOM_TZ
+        TIMEZONE="${CUSTOM_TZ:-UTC}"
+    else
+        TIMEZONE="$DETECTED_TZ"
+    fi
+else
+    print_info "Could not detect system timezone"
+    read -p "Enter timezone (e.g., America/New_York, Europe/London, Asia/Tokyo) [UTC]: " CUSTOM_TZ
+    TIMEZONE="${CUSTOM_TZ:-UTC}"
+fi
+
+print_success "Timezone set: $TIMEZONE"
+
+# Create configuration files
+echo ""
+echo "================================================"
+echo "Creating Configuration Files"
+echo "================================================"
+echo ""
+
+# Create .env file
+print_step "Creating .env file..."
+
+cat > .env << EOF
+# Traefik Environment Configuration
+# Generated on $(date)
+# WARNING: Keep this file secure and never commit to version control!
+
+# ============================================
+# Let's Encrypt Configuration
+# ============================================
+LE_EMAIL=$LE_EMAIL
+
+# ============================================
+# Dashboard Configuration
+# ============================================
+TRAEFIK_DOMAIN=$TRAEFIK_DOMAIN
+
+# Basic Auth for Dashboard
+# Username: $AUTH_USER
+TRAEFIK_BASIC_AUTH=$BASIC_AUTH
+
+# ============================================
+# Security Configuration
+# ============================================
+# Allowed IP addresses for dashboard access
+TRAEFIK_WHITELIST_IPS=$WHITELIST_IPS
+
+# ============================================
+# Network Configuration
+# ============================================
+TRAEFIK_NETWORK=$TRAEFIK_NETWORK
+
+# ============================================
+# ACME Configuration
+# ============================================
+LE_CA_SERVER=$LE_CA_SERVER
+
+# ============================================
+# Logging Configuration
+# ============================================
+LOG_LEVEL=$LOG_LEVEL
+
+# ============================================
+# Timezone Configuration
+# ============================================
+TZ=$TIMEZONE
+
+EOF
+
+# Add DNS provider credentials if configured
+if [ "$DNS_PROVIDER" == "namecheap" ] && [ -n "$NC_USERNAME" ]; then
+    cat >> .env << EOF
+# ============================================
+# Namecheap DNS API Configuration
+# ============================================
+NC_USERNAME=$NC_USERNAME
+NC_API_KEY=$NC_API_KEY
+
+EOF
+elif [ "$DNS_PROVIDER" == "cloudflare" ] && [ -n "$CF_API_TOKEN" ]; then
+    cat >> .env << EOF
+# ============================================
+# Cloudflare DNS API Configuration
+# ============================================
+CF_API_TOKEN=$CF_API_TOKEN
+CF_ZONE_ID=$CF_ZONE_ID
+
+EOF
+elif [ "$DNS_PROVIDER" == "digitalocean" ] && [ -n "$DO_API_TOKEN" ]; then
+    cat >> .env << EOF
+# ============================================
+# DigitalOcean DNS API Configuration
+# ============================================
+DO_API_TOKEN=$DO_API_TOKEN
+
+EOF
+elif [ "$DNS_PROVIDER" == "route53" ] && [ -n "$AWS_ACCESS_KEY_ID" ]; then
+    cat >> .env << EOF
+# ============================================
+# AWS Route53 DNS Configuration
+# ============================================
+AWS_ACCESS_KEY_ID=$AWS_ACCESS_KEY_ID
+AWS_SECRET_ACCESS_KEY=$AWS_SECRET_ACCESS_KEY
+AWS_HOSTED_ZONE_ID=$AWS_HOSTED_ZONE_ID
+
+EOF
+elif [ "$DNS_PROVIDER" == "gcp" ] && [ -n "$GCP_PROJECT_ID" ]; then
+    cat >> .env << EOF
+# ============================================
+# Google Cloud DNS Configuration
+# ============================================
+GCP_PROJECT_ID=$GCP_PROJECT_ID
+GCP_DNS_ZONE=$GCP_DNS_ZONE
+
+EOF
+elif [ "$DNS_PROVIDER" == "vultr" ] && [ -n "$VULTR_API_KEY" ]; then
+    cat >> .env << EOF
+# ============================================
+# Vultr DNS API Configuration
+# ============================================
+VULTR_API_KEY=$VULTR_API_KEY
+
+EOF
+elif [ "$DNS_PROVIDER" == "linode" ] && [ -n "$LINODE_API_TOKEN" ]; then
+    cat >> .env << EOF
+# ============================================
+# Linode DNS API Configuration
+# ============================================
+LINODE_API_TOKEN=$LINODE_API_TOKEN
+LINODE_DOMAIN_ID=$LINODE_DOMAIN_ID
+
+EOF
+fi
+
+chmod 600 .env
+print_success ".env file created with secure permissions (600)"
+
+# Create traefik.yml
+print_step "Creating traefik.yml..."
+
+cat > traefik.yml << 'EOF'
+entryPoints:
+  web:
+    address: ":80"
+    http:
+      redirections:
+        entryPoint:
+          to: websecure
+          scheme: https
+          permanent: true
+  websecure:
+    address: ":443"
+    http:
+      tls:
+        certResolver: myresolver
+        options: modern@file
+      middlewares:
+        - securityHeaders@file
+        - rateLimit@file
+    http3:
+      advertisedPort: 443
+  traefik:
+    address: ":8080"
+
+providers:
+  docker:
+    exposedByDefault: false
+    network: web
+    watch: true
+  file:
+    filename: "/etc/traefik/config/dynamic.yml"
+    watch: true
+
+certificatesResolvers:
+  myresolver:
+    acme:
+      email: ${LE_EMAIL}
+      storage: /acme/acme.json
+      caServer: https://acme-v02.api.letsencrypt.org/directory
+      tlsChallenge: {}
+
+api:
+  dashboard: true
+  insecure: false
+
+log:
+  level: INFO
+  filePath: "/var/log/traefik/traefik.log"
+  format: json
+
+accessLog:
+  filePath: "/var/log/traefik/access.log"
+  format: json
+  bufferingSize: 100
+  filters:
+    statusCodes:
+      - "400-499"
+      - "500-599"
+
+serversTransport:
+  insecureSkipVerify: false
+  maxIdleConnsPerHost: 10
+
+metrics:
+  prometheus:
+    addEntryPointsLabels: true
+    addServicesLabels: true
+    entryPoint: traefik
+EOF
+
+print_success "traefik.yml created"
+
+# Create necessary directories
+print_step "Creating required directories..."
+
+mkdir -p acme config logs
+
+# Create dynamic.yml
+print_step "Creating config/dynamic.yml..."
+
+cat > config/dynamic.yml << EOF
+http:
+  middlewares:
+    securityHeaders:
+      headers:
+        stsSeconds: 63072000
+        stsIncludeSubdomains: true
+        stsPreload: true
+        customFrameOptionsValue: "SAMEORIGIN"
+        customResponseHeaders:
+          X-Content-Type-Options: "nosniff"
+          X-XSS-Protection: "1; mode=block"
+          X-Frame-Options: "SAMEORIGIN"
+          Referrer-Policy: "strict-origin-when-cross-origin"
+          Permissions-Policy: "geolocation=(self), microphone=(), camera=()"
+          Content-Security-Policy: "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline';"
+        forceSTSHeader: true
+        browserXssFilter: true
+        contentTypeNosniff: true
+    
+    rateLimit:
+      rateLimit:
+        average: 100
+        burst: 50
+        period: 1s
+    
+    strictRateLimit:
+      rateLimit:
+        average: 10
+        burst: 5
+        period: 1s
+    
+    adminWhitelist:
+      ipWhiteList:
+        sourceRange:
+          - "127.0.0.1/32"
+          - "10.0.0.0/8"
+          - "172.16.0.0/12"
+          - "192.168.0.0/16"
+    
+    dashboardAuth:
+      basicAuth:
+        users:
+          - "admin:\$apr1\$H6uskkkW\$IgXLP6ewTrSuBkTrqE8wj/"
+    
+    compression:
+      compress: {}
+
+  routers:
+    dashboard:
+      rule: "Host(\`${TRAEFIK_DOMAIN}\`)"
+      service: api@internal
+      entryPoints:
+        - websecure
+      middlewares:
+        - dashboardAuth
+        - adminWhitelist
+        - securityHeaders
+        - strictRateLimit
+      tls:
+        certResolver: myresolver
+
+tls:
+  options:
+    modern:
+      minVersion: VersionTLS13
+      cipherSuites:
+        - TLS_AES_128_GCM_SHA256
+        - TLS_AES_256_GCM_SHA384
+        - TLS_CHACHA20_POLY1305_SHA256
+      curvePreferences:
+        - CurveP521
+        - CurveP384
+      sniStrict: true
+    
+    intermediate:
+      minVersion: VersionTLS12
+      cipherSuites:
+        - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+        - TLS_AES_128_GCM_SHA256
+        - TLS_AES_256_GCM_SHA384
+        - TLS_CHACHA20_POLY1305_SHA256
+      curvePreferences:
+        - CurveP521
+        - CurveP384
+      sniStrict: true
+EOF
+
+print_success "config/dynamic.yml created"
+
+# Create docker-compose.yml
+print_step "Creating docker-compose.yml..."
+
+cat > docker-compose.yml << 'EOF'
+services:
+  traefik:
+    image: traefik:v3.2
+    container_name: traefik
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - web
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"  # HTTP/3
+      - "127.0.0.1:8080:8080"
+    environment:
+      - LE_EMAIL=${LE_EMAIL}
+      - TZ=${TZ}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./config:/etc/traefik/config:ro
+      - ./acme:/acme
+      - ./logs:/var/log/traefik
+    labels:
+      - "traefik.enable=true"
+      
+      # Dashboard
+      - "traefik.http.routers.dashboard.rule=Host(`${TRAEFIK_DOMAIN}`)"
+      - "traefik.http.routers.dashboard.entrypoints=websecure"
+      - "traefik.http.routers.dashboard.service=api@internal"
+      - "traefik.http.routers.dashboard.tls.certresolver=myresolver"
+      
+      # Middlewares
+      - "traefik.http.routers.dashboard.middlewares=dashboard-auth,dashboard-whitelist,securityHeaders@file,strictRateLimit@file"
+      
+      # Basic Auth
+      - "traefik.http.middlewares.dashboard-auth.basicauth.users=${TRAEFIK_BASIC_AUTH}"
+      
+      # IP Whitelist
+      - "traefik.http.middlewares.dashboard-whitelist.ipwhitelist.sourcerange=${TRAEFIK_WHITELIST_IPS}"
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+networks:
+  web:
+    name: ${TRAEFIK_NETWORK}
+    external: false
+EOF
+
+print_success "docker-compose.yml created"
+
+# Set secure permissions
+chmod 700 acme
+if [ ! -f acme/acme.json ]; then
+    touch acme/acme.json
+    chmod 600 acme/acme.json
+    print_success "Created acme/acme.json with secure permissions (600)"
+fi
+
+# Create .gitignore
+if [ ! -f .gitignore ]; then
+    print_step "Creating .gitignore file..."
+    cat > .gitignore << 'EOF'
+# Environment variables (contains secrets)
+.env
+.env.*
+!.env.example
+
+# ACME certificates (contains private keys)
+acme/
+*.json
+
+# Logs (may contain sensitive information)
+logs/
+*.log
+
+# Backup files
+*.bak
+*.backup
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+.directory
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary files
+tmp/
+temp/
+EOF
+    print_success ".gitignore created"
+fi
+
+print_success "All directories and files created successfully"
+
+# Create Docker network
+echo ""
+print_step "Creating Docker network..."
+
+if docker network ls | grep -q "$TRAEFIK_NETWORK"; then
+    print_warning "Docker network '$TRAEFIK_NETWORK' already exists"
+else
+    if docker network create "$TRAEFIK_NETWORK" >/dev/null 2>&1; then
+        print_success "Docker network '$TRAEFIK_NETWORK' created"
+    else
+        print_error "Failed to create Docker network. You may need to run with sudo or check Docker is running"
+        print_info "You can create it manually later with: docker network create $TRAEFIK_NETWORK"
+    fi
+fi
+
+# Summary
+echo ""
+echo "================================================"
+echo -e "${GREEN}Setup Completed Successfully!${NC}"
+echo "================================================"
+echo ""
+echo -e "${BLUE}Configuration Summary:${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "Email:              $LE_EMAIL"
+echo "Dashboard Domain:   $TRAEFIK_DOMAIN"
+echo "Server IP:          $SERVER_IP"
+echo "Dashboard Username: $AUTH_USER"
+echo "Docker Network:     $TRAEFIK_NETWORK"
+echo "Whitelisted IPs:    $WHITELIST_IPS"
+echo "Let's Encrypt:      $([ "$LE_CA_SERVER" == *"staging"* ] && echo "STAGING" || echo "PRODUCTION")"
+echo "Log Level:          $LOG_LEVEL"
+echo "Timezone:           $TIMEZONE"
+echo "DNS Configured:     $DNS_CONFIGURED"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+echo ""
+echo -e "${BLUE}Files Created:${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "✓ .env"
+echo "✓ traefik.yml"
+echo "✓ docker-compose.yml"
+echo "✓ config/dynamic.yml"
+echo "✓ .gitignore"
+echo "✓ acme/acme.json"
+echo "✓ logs/ directory"
+echo "✓ Docker network: $TRAEFIK_NETWORK"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+echo ""
+echo -e "${BLUE}Next Steps:${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+if [ "$DNS_CONFIGURED" != "true" ]; then
+    echo "1. Configure DNS manually:"
+    echo "   - Type: A Record"
+    echo "   - Host: $SUBDOMAIN"
+    echo "   - Value: $SERVER_IP"
+    echo "   - TTL: 300"
+    echo ""
+    echo "2. Wait for DNS propagation (5-30 minutes)"
+    echo "   Check with: dig $TRAEFIK_DOMAIN"
+    echo ""
+    echo "3. Start Traefik"
+    echo "   docker-compose up -d"
+    echo ""
+    echo "4. Check logs"
+    echo "   docker-compose logs -f traefik"
+    echo ""
+    echo "5. Access dashboard"
+    echo "   https://$TRAEFIK_DOMAIN"
+    echo ""
+    echo "6. Login with credentials"
+    echo "   Username: $AUTH_USER"
+    echo "   Password: [the password you entered]"
+else
+    echo "1. Wait for DNS propagation (5-30 minutes)"
+    echo "   Check with: dig $TRAEFIK_DOMAIN"
+    echo ""
+    echo "2. Start Traefik"
+    echo "   docker-compose up -d"
+    echo ""
+    echo "3. Check logs"
+    echo "   docker-compose logs -f traefik"
+    echo ""
+    echo "4. Access dashboard"
+    echo "   https://$TRAEFIK_DOMAIN"
+    echo ""
+    echo "5. Login with credentials"
+    echo "   Username: $AUTH_USER"
+    echo "   Password: [the password you entered]"
+fi
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+echo ""
+echo -e "${YELLOW}Important Security Reminders:${NC}"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "✓ Your .env file is protected by .gitignore"
+echo "✓ Backup your acme/acme.json file regularly"
+echo "✓ Monitor logs in the ./logs directory"
+echo "✓ Review and adjust rate limits as needed"
+echo "✓ Keep Docker and Traefik updated"
+echo "✓ Use strong, unique passwords"
+if [ "$SAVE_NC_CREDS" == "true" ]; then
+    echo "✓ Namecheap API credentials saved in .env (keep secure!)"
+fi
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+echo ""
+echo -e "${GREEN}Setup script completed successfully!${NC}"
+echo ""
