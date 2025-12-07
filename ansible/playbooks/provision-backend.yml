@@ -1,0 +1,35 @@
+- name: Provision backend nodes
+  hosts: all
+  become: true
+  vars:
+    app_dir: "/home/{{ ansible_user }}/apps"
+  tasks:
+    - apt:
+        update_cache: yes
+    - apt:
+        name: docker.io
+        state: present
+    - user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: yes
+
+    - name: Install Tailscale
+      shell: |
+        curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/focal.gpg | sudo apt-key add -
+        curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/focal.list | sudo tee /etc/apt/sources.list.d/tailscale.list
+        apt-get update
+        apt-get install -y tailscale
+      args:
+        creates: /usr/bin/tailscale
+
+    - name: Tailscale up (use authkey)
+      shell: tailscale up --authkey {{ tailscale_authkey }} --hostname {{ inventory_hostname }} --accept-routes
+      when: tailscale_authkey is defined
+
+    - name: Create app directory
+      file:
+        path: "{{ app_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        mode: '0755'

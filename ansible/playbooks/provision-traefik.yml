@@ -1,0 +1,115 @@
+---
+- name: Provision Traefik edge VM
+  hosts: all
+  become: true
+  vars:
+    home_dir: "/home/{{ ansible_user | default('daniel') }}"
+    ansible_python_interpreter: /usr/bin/python3
+  tasks:
+    - name: Ensure apt cache is updated
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install Python Docker library
+      apt:
+        name: python3-docker
+        state: present
+
+    - name: Ensure Docker service is started
+      service:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Wait until Docker daemon is running
+      ansible.builtin.wait_for:
+        path: /var/run/docker.sock
+        state: present
+        timeout: 60
+
+    - name: Ensure user in docker group
+      user:
+        name: "{{ ansible_user | default('daniel') }}"
+        groups: docker
+        append: yes
+
+    - name: Sync traefik directory to remote host
+      ansible.posix.synchronize:
+        src: /home/daniel/projects/instances_2026/traefik/
+        dest: "{{ home_dir }}/traefik/"
+        archive: yes
+        delete: no
+        rsync_opts:
+          - "--rsh=ssh -i {{ ansible_ssh_private_key_file }} -o StrictHostKeyChecking=no"
+      delegate_to: localhost
+      become: no
+
+    - name: Fix permissions on remote Traefik directory
+      file:
+        path: "{{ home_dir }}/traefik"
+        owner: daniel
+        group: daniel
+        mode: '0755'
+        recurse: yes
+
+    - name: Ensure acme directory exists
+      file:
+        path: "{{ home_dir }}/traefik/acme"
+        state: directory
+        owner: daniel
+        group: daniel
+        mode: '0755'
+
+    - name: Touch acme.json file
+      file:
+        path: "{{ home_dir }}/traefik/acme/acme.json"
+        state: touch
+        owner: daniel
+        group: daniel
+        mode: '0600'
+
+    - name: Fix permissions for Traefik acme.json
+      ansible.builtin.file:
+        path: "{{ home_dir }}/traefik/acme/acme.json"
+        owner: daniel
+        group: daniel
+        mode: '0600'
+
+    - name: Start Traefik using compose v2
+      community.docker.docker_compose_v2:
+        project_src: "{{ home_dir }}/traefik"
+        pull: always
+        state: present
+
+    - name: Wait for Traefik to be healthy
+      ansible.builtin.wait_for:
+        port: 80
+        host: 0.0.0.0
+        timeout: 60
+        delay: 5
+
+    - name: Install Tailscale (deb)
+      shell: |
+        curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/focal.gpg | sudo apt-key add -
+        curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/focal.list | sudo tee /etc/apt/sources.list.d/tailscale.list
+        apt-get update
+        apt-get install -y tailscale
+      args:
+        creates: /usr/bin/tailscale
+
+    - name: Start tailscale and authenticate with authkey (if provided)
+      shell: |
+        tailscale up --authkey {{ tailscale_authkey }} --hostname traefik-edge --accept-routes
+      args:
+        warn: false
+      when: tailscale_authkey is defined
+
+    - name: Display Traefik access information
+      debug:
+        msg:
+          - "Traefik is now running!"
+          - "HTTP: http://{{ ansible_default_ipv4.address }}"
+          - "HTTPS: https://{{ ansible_default_ipv4.address }}"
+          - "Dashboard (if enabled): http://{{ ansible_default_ipv4.address }}:8080"
+          - "Check logs: docker logs traefik"

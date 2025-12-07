@@ -1,0 +1,32 @@
+---
+- name: Update and upgrade the system
+  hosts: all
+  become: true
+  gather_facts: true
+
+  tasks:
+  - name: Update APT package cache
+    apt:
+      update_cache: yes
+      cache_valid_time: 3600
+
+  - name: Upgrade all packages to latest version
+    apt:
+      upgrade: dist
+      autoremove: yes
+
+  - name: Check if a reboot is required
+    stat:
+      path: /var/run/reboot-required
+    register: reboot_required
+
+  - name: Reboot if required
+    reboot:
+      reboot_timeout: 300
+      test_command: whoami
+    when: reboot_required.stat.exists
+
+  - name: Reboot if kernel was updated
+    reboot:
+      reboot_timeout: 300
+    when: ansible_facts['pkg_mgr'] == 'apt' and ansible_facts['packages']['linux-image-generic'] is defined

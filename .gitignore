@@ -35,3 +35,26 @@ override.tf.json
 # Ignore CLI configuration files
 .terraformrc
 terraform.rc
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+terraform.tfvars
+
+# Ansible
+*.retry
+hosts/
+
+# Secrets
+.env
+*.pem
+*.key
+
+# Backups / archives
+*.tgz
+*.deb
+
+# OS / editor junk
+.vscode/
+.DS_Store
